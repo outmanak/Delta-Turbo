@@ -1,0 +1,239 @@
+name: Build Delta Turbo
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 90
+
+    steps:
+      - name: Download source
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          lfs: true
+          persist-credentials: false
+
+      - name: Implement Turbo A and B
+        run: |
+          python3 <<'PY'
+          from pathlib import Path
+          import re
+
+          p = Path("Cores/DeltaCore/DeltaCore/Emulator Core/EmulatorCore.swift")
+          s = p.read_text()
+
+          def inject(pattern, code):
+              global s
+              s, n = re.subn(pattern, lambda m: m.group(0) + code, s)
+              assert n == 1, f"Unexpected source: {pattern}"
+
+          inject(r'private let emulationLock = NSLock\(\)', '''
+              private let turboLock = NSLock()
+
+              private struct TurboState {
+                  var value: Double
+                  var pressed: Bool
+                  var nextToggle: TimeInterval
+              }
+
+              private var turboButtons: [Int: TurboState] = [:]
+
+              private func turboButton(for input: Input) -> Int? {
+                  guard self.gameType.rawValue == "com.rileytestut.delta.game.ds",
+                        let button = input.intValue,
+                        button == 1 || button == 2 else { return nil }
+                  return button
+              }
+
+              private func beginTurbo(_ input: Input, value: Double) -> Bool {
+                  guard let button = turboButton(for: input),
+                        self._state == .running else { return false }
+
+                  turboLock.lock()
+                  defer { turboLock.unlock() }
+
+                  if turboButtons[button] == nil {
+                      turboButtons[button] = TurboState(
+                          value: value,
+                          pressed: true,
+                          nextToggle: ProcessInfo.processInfo.systemUptime + 0.3
+                      )
+
+                      deltaCore.emulatorBridge.activateInput(
+                          button, value: value, playerIndex: 0
+                      )
+                  }
+
+                  return true
+              }
+
+              private func endTurbo(_ input: Input) -> Bool {
+                  guard let mapped = self.mappedInput(for: input),
+                        let button = turboButton(for: mapped) else { return false }
+
+                  turboLock.lock()
+                  defer { turboLock.unlock() }
+
+                  guard turboButtons.removeValue(forKey: button) != nil
+                  else { return false }
+
+                  deltaCore.emulatorBridge.deactivateInput(
+                      button, playerIndex: 0
+                  )
+
+                  return true
+              }
+
+              private func clearTurbo() {
+                  turboLock.lock()
+                  defer { turboLock.unlock() }
+
+                  for button in turboButtons.keys {
+                      deltaCore.emulatorBridge.deactivateInput(
+                          button, playerIndex: 0
+                      )
+                  }
+
+                  turboButtons.removeAll()
+              }
+
+              private func updateTurbo() {
+                  turboLock.lock()
+                  defer { turboLock.unlock() }
+
+                  let now = ProcessInfo.processInfo.systemUptime
+
+                  for button in Array(turboButtons.keys) {
+                      guard var state = turboButtons[button],
+                            now >= state.nextToggle else { continue }
+
+                      state.pressed.toggle()
+                      state.nextToggle = now + 0.05
+
+                      if state.pressed {
+                          deltaCore.emulatorBridge.activateInput(
+                              button, value: state.value, playerIndex: 0
+                          )
+                      } else {
+                          deltaCore.emulatorBridge.deactivateInput(
+                              button, playerIndex: 0
+                          )
+                      }
+
+                      turboButtons[button] = state
+                  }
+              }
+          ''')
+
+          inject(r'if let adjustedValue\s*\{', '''
+                  if sustainedControllerInput == nil,
+                     gameController.inputType == .controllerSkin,
+                     playerIndex == 0,
+                     !controllerInput.isContinuous,
+                     self.beginTurbo(input, value: adjustedValue) {
+                      return
+                  }
+          ''')
+
+          inject(
+              r'public func gameController\(_ gameController: GameController, didDeactivate input: Input\)\s*\{',
+              '''
+                  if gameController.inputType == .controllerSkin,
+                     gameController.playerIndex == 0,
+                     self.endTurbo(input) {
+                      return
+                  }
+              '''
+          )
+
+          inject(
+              r'func runFrame\(renderGraphics: Bool\)\s*\{',
+              '\n        self.updateTurbo()\n'
+          )
+
+          inject(r'self\._state = \.paused',
+                 '\n        self.clearTurbo()')
+
+          inject(r'self\._state = \.stopped',
+                 '\n        self.clearTurbo()')
+
+          p.write_text(s)
+
+          print("Turbo A/B modification completed.")
+          PY
+
+      - name: Configure unsigned build
+        run: |
+          python3 <<'PY'
+          from pathlib import Path
+
+          p = Path("Delta.xcodeproj/project.pbxproj")
+          s = p.read_text()
+          s = s.replace(
+              "PRODUCT_BUNDLE_IDENTIFIER = com.rileytestut.Delta;",
+              "PRODUCT_BUNDLE_IDENTIFIER = com.outmanak.DeltaTurbo;"
+          )
+          p.write_text(s)
+
+          p = Path("Systems/build.sh")
+          s = p.read_text()
+          s = s.replace(
+              "BITCODE_GENERATION_MODE=bitcode",
+              "CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO"
+          )
+          p.write_text(s)
+          PY
+
+      - name: Compile Delta
+        run: |
+          set -o pipefail
+
+          xcodebuild \
+            -workspace Delta.xcworkspace \
+            -scheme Delta \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/DeltaBuild" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            build 2>&1 | tee build.log
+
+      - name: Package IPA
+        run: |
+          mkdir -p dist/Payload
+
+          ditto \
+            "$RUNNER_TEMP/DeltaBuild/Build/Products/Release-iphoneos/Delta.app" \
+            dist/Payload/Delta.app
+
+          /usr/libexec/PlistBuddy \
+            -c "Set :CFBundleDisplayName Delta Turbo" \
+            dist/Payload/Delta.app/Info.plist || \
+          /usr/libexec/PlistBuddy \
+            -c "Add :CFBundleDisplayName string Delta Turbo" \
+            dist/Payload/Delta.app/Info.plist
+
+          cd dist
+          zip -qry DeltaTurbo.ipa Payload
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: DeltaTurbo
+          path: dist/DeltaTurbo.ipa
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: BuildLog
+          path: build.log
+          if-no-files-found: ignore
